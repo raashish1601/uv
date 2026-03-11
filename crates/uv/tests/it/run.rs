@@ -6901,7 +6901,7 @@ fn run_centralized_env() -> Result<()> {
 
     ----- stderr -----
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
-    Creating virtual environment in centralised location
+    Creating virtual environment in the centralized store
     Resolved 1 package in [TIME]
     Checked in [TIME]
     ");
