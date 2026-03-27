@@ -1203,8 +1203,9 @@ impl EnvVars {
     pub const UV_UNMANAGED_INSTALL: &'static str = "UV_UNMANAGED_INSTALL";
 
     /// The URL from which to download uv using the standalone installer. By default, installs from
-    /// uv's GitHub Releases. `INSTALLER_DOWNLOAD_URL` is also supported as an alias, for backwards
-    /// compatibility.
+    /// uv's GitHub Releases. This should point to a mirror of the same release archives and
+    /// embedded checksums that the installer was generated with. `INSTALLER_DOWNLOAD_URL` is also
+    /// supported as an alias, for backwards compatibility.
     #[attr_added_in("0.8.4")]
     pub const UV_DOWNLOAD_URL: &'static str = "UV_DOWNLOAD_URL";
 

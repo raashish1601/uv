@@ -62,6 +62,16 @@ uv provides a standalone installer to download and install uv:
 
     Alternatively, the installer or binaries can be downloaded directly from [GitHub](#github-releases).
 
+!!! note
+
+    `UV_DOWNLOAD_URL` and `INSTALLER_DOWNLOAD_URL` are for mirrors of the same release archives
+    referenced by the installer script. If an alternate channel publishes different binaries, use
+    that channel's installer script instead of overriding the archive base URL.
+
+    For example, the Wheelnext preview publishes dedicated installers at
+    `https://wheelnext.astral.sh/uv/install.sh` and
+    `https://wheelnext.astral.sh/uv/install.ps1`.
+
 See the reference documentation on the [installer](../reference/installer.md) for details on
 customizing your uv installation.
 
