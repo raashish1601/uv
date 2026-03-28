@@ -38,7 +38,9 @@ use uv_workspace::pyproject::Source;
 use uv_workspace::{DiscoveryOptions, MemberDiscovery, VirtualProject, Workspace, WorkspaceCache};
 
 use crate::commands::pip::loggers::{DefaultInstallLogger, DefaultResolveLogger, InstallLogger};
-use crate::commands::pip::operations::{ChangedDist, Changelog, Modifications};
+use crate::commands::pip::operations::{
+    ChangedDist, Changelog, Error as PipOperationError, Modifications,
+};
 use crate::commands::pip::resolution_markers;
 use crate::commands::pip::{operations, resolution_tags};
 use crate::commands::project::install_target::InstallTarget;
@@ -304,6 +306,27 @@ pub(crate) async fn sync(
                     return Ok(ExitStatus::Success);
                 }
                 // TODO(zanieb): We should respect `--output-format json` for the error case
+                Err(ProjectError::Operation(
+                    ref err @ PipOperationError::OutdatedEnvironment(ref changelog),
+                )) if matches!(output_format, SyncFormat::Json) => {
+                    let report = Report {
+                        schema: SchemaReport::default(),
+                        target: TargetName::from(&target),
+                        project: target.project().map(ProjectReport::from),
+                        script: target.script().map(ScriptReport::from),
+                        sync: SyncReport {
+                            changes: PackageChangesReport::from_changelog(changelog),
+                            ..sync_report
+                        },
+                        lock: None,
+                        dry_run: dry_run.enabled(),
+                    };
+                    if let Some(output) = report.format(output_format) {
+                        writeln!(printer.stdout_important(), "{output}")?;
+                    }
+                    writeln!(printer.stderr(), "{err}")?;
+                    return Ok(ExitStatus::Failure);
+                }
                 Err(ProjectError::Operation(err)) => {
                     return diagnostics::OperationDiagnostic::with_system_certs(
                         client_builder.system_certs(),
@@ -431,6 +454,28 @@ pub(crate) async fn sync(
     .await
     {
         Ok(changelog) => changelog,
+        Err(ProjectError::Operation(
+            ref err @ PipOperationError::OutdatedEnvironment(ref changelog),
+        )) if matches!(output_format, SyncFormat::Json) => {
+            let report = Report {
+                schema: SchemaReport::default(),
+                target: TargetName::from(&target),
+                project: target.project().map(ProjectReport::from),
+                script: target.script().map(ScriptReport::from),
+                sync: SyncReport {
+                    changes: PackageChangesReport::from_changelog(changelog),
+                    ..sync_report
+                },
+                lock: Some(lock_report),
+                dry_run: dry_run.enabled(),
+            };
+
+            if let Some(output) = report.format(output_format) {
+                writeln!(printer.stdout_important(), "{output}")?;
+            }
+            writeln!(printer.stderr(), "{err}")?;
+            return Ok(ExitStatus::Failure);
+        }
         Err(ProjectError::Operation(err)) => {
             return diagnostics::OperationDiagnostic::with_system_certs(
                 client_builder.system_certs(),

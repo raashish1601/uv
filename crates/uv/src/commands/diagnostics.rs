@@ -136,7 +136,7 @@ impl OperationDiagnostic {
                 system_certs_hint(err);
                 None
             }
-            pip::operations::Error::OutdatedEnvironment => {
+            pip::operations::Error::OutdatedEnvironment(_) => {
                 anstream::eprintln!("{}", err);
                 None
             }
