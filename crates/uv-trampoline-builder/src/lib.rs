@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::str::Utf8Error;
 
@@ -27,6 +27,12 @@ const LAUNCHER_AARCH64_GUI: &[u8] = include_bytes!("../trampolines/uv-trampoline
 #[cfg(all(windows, target_arch = "aarch64"))]
 const LAUNCHER_AARCH64_CONSOLE: &[u8] =
     include_bytes!("../trampolines/uv-trampoline-aarch64-console.exe");
+
+const PATH_LENGTH_SIZE: usize = std::mem::size_of::<u32>();
+const MAX_PATH_LENGTH: u32 = 32 * 1024;
+const MAGIC_NUMBER_SIZE: usize = 4;
+const WIN32_ERROR_NOT_SUPPORTED_CODE: i32 = 50;
+const WIN32_ERROR_CALL_NOT_IMPLEMENTED_CODE: i32 = 120;
 
 // https://learn.microsoft.com/en-us/windows/win32/menurc/resource-types
 #[cfg(windows)]
@@ -66,61 +72,11 @@ impl Launcher {
     /// Returns `Err` if the file looks like a trampoline executable but is formatted incorrectly.
     #[cfg(windows)]
     pub fn try_from_path(path: &Path) -> Result<Option<Self>, Error> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::System::LibraryLoader::LOAD_LIBRARY_AS_DATAFILE;
-        use windows::Win32::System::LibraryLoader::LoadLibraryExW;
+        if let Some(launcher) = try_read_resource_launcher(path)? {
+            return Ok(Some(launcher));
+        }
 
-        let path_str = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-
-        // SAFETY: winapi call; null-terminated strings
-        #[allow(unsafe_code)]
-        let Some(module) = (unsafe {
-            LoadLibraryExW(
-                windows::core::PCWSTR(path_str.as_ptr()),
-                None,
-                LOAD_LIBRARY_AS_DATAFILE,
-            )
-            .ok()
-        }) else {
-            return Ok(None);
-        };
-
-        let result = (|| {
-            let Some(kind_data) = read_resource(module, RESOURCE_TRAMPOLINE_KIND) else {
-                return Ok(None);
-            };
-            let Some(kind) = LauncherKind::from_resource_value(kind_data[0]) else {
-                return Err(Error::UnprocessableMetadata);
-            };
-
-            let Some(path_data) = read_resource(module, RESOURCE_PYTHON_PATH) else {
-                return Ok(None);
-            };
-            let python_path = PathBuf::from(
-                String::from_utf8(path_data).map_err(|err| Error::InvalidPath(err.utf8_error()))?,
-            );
-
-            let script_data = read_resource(module, RESOURCE_SCRIPT_DATA);
-
-            Ok(Some(Self {
-                kind,
-                python_path,
-                script_data,
-            }))
-        })();
-
-        // SAFETY: winapi call; handle is known to be valid.
-        #[allow(unsafe_code)]
-        unsafe {
-            windows::Win32::Foundation::FreeLibrary(module)
-                .map_err(|err| Error::Io(io::Error::from_raw_os_error(err.code().0)))?;
-        };
-
-        result
+        try_read_legacy_launcher(path)
     }
 
     /// Write this trampoline launcher to a file.
@@ -136,42 +92,10 @@ impl Launcher {
     #[cfg(windows)]
     pub fn write_to_file(self, file: &mut File, is_gui: bool) -> Result<(), Error> {
         use std::io::Write;
-        use uv_fs::Simplified;
-
         let python_path = self.python_path.simplified_display().to_string();
-
-        // Create temporary file for the base launcher
-        let temp_dir = tempfile::TempDir::new()?;
-        let temp_file = temp_dir
-            .path()
-            .join(format!("uv-trampoline-{}.exe", std::process::id()));
-
-        // Write the launcher binary
-        fs_err::write(&temp_file, get_launcher_bin(is_gui)?)?;
-
-        // Write resources
-        let resources = &[
-            (
-                RESOURCE_TRAMPOLINE_KIND,
-                &[self.kind.to_resource_value()][..],
-            ),
-            (RESOURCE_PYTHON_PATH, python_path.as_bytes()),
-        ];
-        if let Some(script_data) = self.script_data {
-            let mut all_resources = resources.to_vec();
-            all_resources.push((RESOURCE_SCRIPT_DATA, &script_data));
-            write_resources(&temp_file, &all_resources)?;
-        } else {
-            write_resources(&temp_file, resources)?;
-        }
-
-        // Read back the complete file
-        let launcher = fs_err::read(&temp_file)?;
-        fs_err::remove_file(&temp_file)?;
-
-        // Then write it to the handle
+        let launcher =
+            launcher_bytes(self.kind, &python_path, self.script_data.as_deref(), is_gui)?;
         file.write_all(&launcher)?;
-
         Ok(())
     }
 
@@ -197,6 +121,36 @@ pub enum LauncherKind {
 }
 
 impl LauncherKind {
+    fn magic_number(self) -> &'static [u8; MAGIC_NUMBER_SIZE] {
+        match self {
+            Self::Script => b"UVSC",
+            Self::Python => b"UVPY",
+        }
+    }
+
+    fn try_from_bytes(bytes: [u8; MAGIC_NUMBER_SIZE]) -> Option<Self> {
+        if &bytes == Self::Script.magic_number() {
+            return Some(Self::Script);
+        }
+        if &bytes == Self::Python.magic_number() {
+            return Some(Self::Python);
+        }
+        None
+    }
+
+    #[allow(clippy::cast_possible_wrap)]
+    fn try_from_file(file: &mut File) -> Result<Option<Self>, Error> {
+        let Ok(_) = file.seek(io::SeekFrom::End(-(MAGIC_NUMBER_SIZE as i64))) else {
+            return Ok(None);
+        };
+
+        let mut buffer = [0; MAGIC_NUMBER_SIZE];
+        file.read_exact(&mut buffer)
+            .map_err(|err| Error::InvalidLauncherRead("magic number".to_string(), err))?;
+
+        Ok(Self::try_from_bytes(buffer))
+    }
+
     #[cfg(windows)]
     fn to_resource_value(self) -> u8 {
         match self {
@@ -220,8 +174,16 @@ impl LauncherKind {
 pub enum Error {
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error("Only paths with a length up to 32KB are supported but found a length of {0} bytes")]
+    InvalidPathLength(u32),
+    #[error("Only data with a length up to usize is supported but found a length of {0} bytes")]
+    InvalidDataLength(u64),
     #[error("Failed to parse executable path")]
     InvalidPath(#[source] Utf8Error),
+    #[error("Failed to seek to {0} at offset {1}")]
+    InvalidLauncherSeek(String, i64, #[source] io::Error),
+    #[error("Failed to read launcher {0}")]
+    InvalidLauncherRead(String, #[source] io::Error),
     #[error(
         "Unable to create Windows launcher for: {0} (only x86_64, x86, and arm64 are supported)"
     )]
@@ -275,6 +237,95 @@ fn get_launcher_bin(gui: bool) -> Result<&'static [u8], Error> {
     })
 }
 
+#[cfg(windows)]
+fn launcher_bytes(
+    kind: LauncherKind,
+    python_path: &str,
+    script_data: Option<&[u8]>,
+    is_gui: bool,
+) -> Result<Vec<u8>, Error> {
+    let launcher_bin = get_launcher_bin(is_gui)?;
+    let script_data = match kind {
+        LauncherKind::Script => Some(script_data.ok_or(Error::UnprocessableMetadata)?),
+        LauncherKind::Python => None,
+    };
+
+    let temp_dir = tempfile::TempDir::new()?;
+    let temp_file = temp_dir
+        .path()
+        .join(format!("uv-trampoline-{}.exe", std::process::id()));
+    fs_err::write(&temp_file, launcher_bin)?;
+
+    let kind_data = [kind.to_resource_value()];
+    let mut resources = vec![
+        (RESOURCE_TRAMPOLINE_KIND, kind_data.as_slice()),
+        (RESOURCE_PYTHON_PATH, python_path.as_bytes()),
+    ];
+    if let Some(script_data) = script_data {
+        resources.push((RESOURCE_SCRIPT_DATA, script_data));
+    }
+
+    match write_resources(&temp_file, &resources) {
+        Ok(()) => Ok(fs_err::read(&temp_file)?),
+        Err(err) if is_unsupported_resource_write_error(&err) => {
+            legacy_launcher_bytes(kind, python_path, script_data, launcher_bin)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(windows)]
+fn legacy_launcher_bytes(
+    kind: LauncherKind,
+    python_path: &str,
+    script_data: Option<&[u8]>,
+    launcher_bin: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let Some(path_length) = u32::try_from(python_path.len()).ok() else {
+        return Err(Error::InvalidPathLength(u32::MAX));
+    };
+    if path_length > MAX_PATH_LENGTH {
+        return Err(Error::InvalidPathLength(path_length));
+    }
+
+    let mut launcher = Vec::with_capacity(
+        launcher_bin.len()
+            + script_data.map_or(0, <[u8]>::len)
+            + python_path.len()
+            + PATH_LENGTH_SIZE
+            + MAGIC_NUMBER_SIZE,
+    );
+    launcher.extend_from_slice(launcher_bin);
+    if let LauncherKind::Script = kind {
+        launcher.extend_from_slice(script_data.ok_or(Error::UnprocessableMetadata)?);
+    }
+    launcher.extend_from_slice(python_path.as_bytes());
+    launcher.extend_from_slice(&path_length.to_le_bytes());
+    launcher.extend_from_slice(kind.magic_number());
+    Ok(launcher)
+}
+
+#[cfg(windows)]
+const fn hresult_from_win32(code: i32) -> i32 {
+    ((code as u32) & 0x0000_FFFF | 0x8007_0000) as i32
+}
+
+#[cfg(windows)]
+fn is_unsupported_resource_write_error(error: &Error) -> bool {
+    let Error::WriteResources { err, .. } = error else {
+        return false;
+    };
+
+    matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == WIN32_ERROR_NOT_SUPPORTED_CODE
+                || code == WIN32_ERROR_CALL_NOT_IMPLEMENTED_CODE
+                || code == hresult_from_win32(WIN32_ERROR_NOT_SUPPORTED_CODE)
+                || code == hresult_from_win32(WIN32_ERROR_CALL_NOT_IMPLEMENTED_CODE)
+    )
+}
+
 /// Helper to write Windows PE resources
 #[cfg(windows)]
 fn write_resources(path: &Path, resources: &[(windows::core::PCWSTR, &[u8])]) -> Result<(), Error> {
@@ -300,15 +351,25 @@ fn write_resources(path: &Path, resources: &[(windows::core::PCWSTR, &[u8])]) ->
             .map_err(map_err)?;
 
         for (name, data) in resources {
-            UpdateResourceW(
+            let data_len = match u32::try_from(data.len()) {
+                Ok(data_len) => data_len,
+                Err(_) => {
+                    let _ = EndUpdateResourceW(handle, true);
+                    return Err(Error::ResourceTooLarge);
+                }
+            };
+
+            if let Err(err) = UpdateResourceW(
                 handle,
                 windows::core::PCWSTR(RT_RCDATA as *const _),
                 *name,
                 0,
                 Some(data.as_ptr().cast()),
-                u32::try_from(data.len()).map_err(|_| Error::ResourceTooLarge)?,
-            )
-            .map_err(&map_err)?;
+                data_len,
+            ) {
+                let _ = EndUpdateResourceW(handle, true);
+                return Err(map_err(err));
+            }
         }
 
         EndUpdateResourceW(handle, false).map_err(map_err)?;
@@ -355,6 +416,148 @@ fn read_resource(
     }
 }
 
+#[cfg(windows)]
+fn try_read_resource_launcher(path: &Path) -> Result<Option<Launcher>, Error> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::System::LibraryLoader::LOAD_LIBRARY_AS_DATAFILE;
+    use windows::Win32::System::LibraryLoader::LoadLibraryExW;
+
+    let path_str = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+
+    // SAFETY: winapi call; null-terminated strings
+    #[allow(unsafe_code)]
+    let Some(module) = (unsafe {
+        LoadLibraryExW(
+            windows::core::PCWSTR(path_str.as_ptr()),
+            None,
+            LOAD_LIBRARY_AS_DATAFILE,
+        )
+        .ok()
+    }) else {
+        return Ok(None);
+    };
+
+    let result = (|| {
+        let Some(kind_data) = read_resource(module, RESOURCE_TRAMPOLINE_KIND) else {
+            return Ok(None);
+        };
+        let Some(kind) = kind_data
+            .first()
+            .and_then(|value| LauncherKind::from_resource_value(*value))
+        else {
+            return Err(Error::UnprocessableMetadata);
+        };
+
+        let Some(path_data) = read_resource(module, RESOURCE_PYTHON_PATH) else {
+            return Err(Error::UnprocessableMetadata);
+        };
+        let python_path = PathBuf::from(
+            String::from_utf8(path_data).map_err(|err| Error::InvalidPath(err.utf8_error()))?,
+        );
+
+        let script_data = match kind {
+            LauncherKind::Script => Some(
+                read_resource(module, RESOURCE_SCRIPT_DATA).ok_or(Error::UnprocessableMetadata)?,
+            ),
+            LauncherKind::Python => None,
+        };
+
+        Ok(Some(Launcher {
+            kind,
+            python_path,
+            script_data,
+        }))
+    })();
+
+    // SAFETY: winapi call; handle is known to be valid.
+    #[allow(unsafe_code)]
+    unsafe {
+        windows::Win32::Foundation::FreeLibrary(module)
+            .map_err(|err| Error::Io(io::Error::from_raw_os_error(err.code().0)))?;
+    };
+
+    result
+}
+
+#[cfg(windows)]
+#[allow(clippy::cast_possible_wrap)]
+fn try_read_legacy_launcher(path: &Path) -> Result<Option<Launcher>, Error> {
+    let mut file = File::open(path)?;
+
+    let Some(kind) = LauncherKind::try_from_file(&mut file)? else {
+        return Ok(None);
+    };
+
+    let path_length_offset = (MAGIC_NUMBER_SIZE + PATH_LENGTH_SIZE) as i64;
+    file.seek(io::SeekFrom::End(-path_length_offset))
+        .map_err(|err| {
+            Error::InvalidLauncherSeek("path length".to_string(), path_length_offset, err)
+        })?;
+
+    let mut buffer = [0; PATH_LENGTH_SIZE];
+    file.read_exact(&mut buffer)
+        .map_err(|err| Error::InvalidLauncherRead("path length".to_string(), err))?;
+
+    let path_length = {
+        let raw_length = u32::from_le_bytes(buffer);
+        if raw_length > MAX_PATH_LENGTH {
+            return Err(Error::InvalidPathLength(raw_length));
+        }
+        raw_length as usize
+    };
+
+    let path_offset = (MAGIC_NUMBER_SIZE + PATH_LENGTH_SIZE + path_length) as i64;
+    file.seek(io::SeekFrom::End(-path_offset)).map_err(|err| {
+        Error::InvalidLauncherSeek("executable path".to_string(), path_offset, err)
+    })?;
+
+    let mut buffer = vec![0; path_length];
+    file.read_exact(&mut buffer)
+        .map_err(|err| Error::InvalidLauncherRead("executable path".to_string(), err))?;
+
+    let python_path = PathBuf::from(
+        String::from_utf8(buffer).map_err(|err| Error::InvalidPath(err.utf8_error()))?,
+    );
+
+    let file_size = file
+        .seek(io::SeekFrom::End(0))
+        .map_err(|err| Error::InvalidLauncherSeek("size probe".to_string(), 0, err))?;
+    let file_size = usize::try_from(file_size).map_err(|_| Error::InvalidDataLength(file_size))?;
+
+    file.seek(io::SeekFrom::Start(0))
+        .map_err(|err| Error::InvalidLauncherSeek("rewind".to_string(), 0, err))?;
+    let payload_len = file_size.saturating_sub(MAGIC_NUMBER_SIZE + PATH_LENGTH_SIZE + path_length);
+    let mut payload = vec![0; payload_len];
+    file.read_exact(&mut payload)
+        .map_err(|err| Error::InvalidLauncherRead("payload".to_string(), err))?;
+
+    let script_data = match kind {
+        LauncherKind::Script => Some(strip_script_data(&payload)?),
+        LauncherKind::Python => None,
+    };
+
+    Ok(Some(Launcher {
+        kind,
+        python_path,
+        script_data,
+    }))
+}
+
+#[cfg(windows)]
+fn strip_script_data(payload: &[u8]) -> Result<Vec<u8>, Error> {
+    for launcher_bin in [get_launcher_bin(false)?, get_launcher_bin(true)?] {
+        if let Some(script_data) = payload.strip_prefix(launcher_bin) {
+            return Ok(script_data.to_vec());
+        }
+    }
+
+    Err(Error::UnprocessableMetadata)
+}
+
 /// Construct a Windows script launcher.
 ///
 /// On Unix, this always returns [`Error::NotWindows`]. Trampolines are a Windows-specific feature
@@ -387,8 +590,6 @@ pub fn windows_script_launcher(
 
     use uv_fs::Simplified;
 
-    let launcher_bin: &[u8] = get_launcher_bin(is_gui)?;
-
     let mut payload: Vec<u8> = Vec::new();
     {
         // We're using the zip writer, but with stored compression
@@ -407,34 +608,12 @@ pub fn windows_script_launcher(
 
     let python = python_executable.as_ref();
     let python_path = python.simplified_display().to_string();
-
-    // Start with base launcher binary
-    // Create temporary file for the launcher
-    let temp_dir = tempfile::TempDir::new()?;
-    let temp_file = temp_dir
-        .path()
-        .join(format!("uv-trampoline-{}.exe", std::process::id()));
-    fs_err::write(&temp_file, launcher_bin)?;
-
-    // Write resources
-    let resources = &[
-        (
-            RESOURCE_TRAMPOLINE_KIND,
-            &[LauncherKind::Script.to_resource_value()][..],
-        ),
-        (RESOURCE_PYTHON_PATH, python_path.as_bytes()),
-        (RESOURCE_SCRIPT_DATA, &payload),
-    ];
-    write_resources(&temp_file, resources)?;
-
-    // Read back the complete file
-    // TODO(zanieb): It's weird that we write/read from a temporary file here because in the main
-    // usage at `write_script_entrypoints` we do the same thing again. We should refactor these
-    // to avoid repeated work.
-    let launcher = fs_err::read(&temp_file)?;
-    fs_err::remove_file(temp_file)?;
-
-    Ok(launcher)
+    launcher_bytes(
+        LauncherKind::Script,
+        &python_path,
+        Some(payload.as_slice()),
+        is_gui,
+    )
 }
 
 /// Construct a Windows Python launcher.
@@ -461,38 +640,15 @@ pub fn windows_python_launcher(
 ) -> Result<Vec<u8>, Error> {
     use uv_fs::Simplified;
 
-    let launcher_bin: &[u8] = get_launcher_bin(is_gui)?;
-
     let python = python_executable.as_ref();
     let python_path = python.simplified_display().to_string();
-
-    // Create temporary file for the launcher
-    let temp_dir = tempfile::TempDir::new()?;
-    let temp_file = temp_dir
-        .path()
-        .join(format!("uv-trampoline-{}.exe", std::process::id()));
-    fs_err::write(&temp_file, launcher_bin)?;
-
-    // Write resources
-    let resources = &[
-        (
-            RESOURCE_TRAMPOLINE_KIND,
-            &[LauncherKind::Python.to_resource_value()][..],
-        ),
-        (RESOURCE_PYTHON_PATH, python_path.as_bytes()),
-    ];
-    write_resources(&temp_file, resources)?;
-
-    // Read back the complete file
-    let launcher = fs_err::read(&temp_file)?;
-    fs_err::remove_file(temp_file)?;
-
-    Ok(launcher)
+    launcher_bytes(LauncherKind::Python, &python_path, None, is_gui)
 }
 
 #[cfg(all(test, windows))]
 #[expect(clippy::print_stdout)]
 mod test {
+    use std::io;
     use std::io::Write;
     use std::path::Path;
     use std::path::PathBuf;
@@ -502,6 +658,7 @@ mod test {
     use assert_cmd::prelude::OutputAssertExt;
     use assert_fs::prelude::PathChild;
     use fs_err::File;
+    use uv_fs::Simplified;
 
     use which::which;
 
@@ -784,6 +941,70 @@ if __name__ == "__main__":
             .stdout("Hello from Python Launcher\r\n");
 
         Ok(())
+    }
+
+    #[test]
+    fn legacy_script_launcher_is_readable() -> Result<()> {
+        let temp_dir = assert_fs::TempDir::new()?;
+        let launcher_path = temp_dir.child("launcher.legacy.exe");
+        let expected_path = PathBuf::from(r"C:\Python312\python.exe");
+        let python_path = expected_path.simplified_display().to_string();
+        let expected_script_data = b"fake-zip-payload".to_vec();
+        let launcher = super::legacy_launcher_bytes(
+            LauncherKind::Script,
+            &python_path,
+            Some(expected_script_data.as_slice()),
+            super::get_launcher_bin(false)?,
+        )?;
+        File::create(launcher_path.path())?.write_all(&launcher)?;
+
+        let launcher = Launcher::try_from_path(launcher_path.path())?
+            .expect("legacy launcher should be readable");
+
+        assert_eq!(launcher.kind, LauncherKind::Script);
+        assert_eq!(launcher.python_path, expected_path);
+        assert_eq!(
+            launcher.script_data.as_deref(),
+            Some(expected_script_data.as_slice())
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_python_launcher_is_readable() -> Result<()> {
+        let temp_dir = assert_fs::TempDir::new()?;
+        let launcher_path = temp_dir.child("launcher.legacy.exe");
+        let expected_path = PathBuf::from(r"C:\Python312\python.exe");
+        let python_path = expected_path.simplified_display().to_string();
+        let launcher = super::legacy_launcher_bytes(
+            LauncherKind::Python,
+            &python_path,
+            None,
+            super::get_launcher_bin(false)?,
+        )?;
+        File::create(launcher_path.path())?.write_all(&launcher)?;
+
+        let launcher = Launcher::try_from_path(launcher_path.path())?
+            .expect("legacy launcher should be readable");
+
+        assert_eq!(launcher.kind, LauncherKind::Python);
+        assert_eq!(launcher.python_path, expected_path);
+        assert_eq!(launcher.script_data, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_resource_write_hresult_is_recognized() {
+        let error = super::Error::WriteResources {
+            path: PathBuf::from("launcher.exe"),
+            err: io::Error::from_raw_os_error(super::hresult_from_win32(
+                super::WIN32_ERROR_CALL_NOT_IMPLEMENTED_CODE,
+            )),
+        };
+
+        assert!(super::is_unsupported_resource_write_error(&error));
     }
 
     #[test]

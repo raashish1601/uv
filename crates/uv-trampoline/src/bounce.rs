@@ -32,6 +32,7 @@ use crate::{error, format, warn};
 
 // https://learn.microsoft.com/en-us/windows/win32/menurc/resource-types
 const RT_RCDATA: u16 = 10;
+const MAGIC_NUMBER_SIZE: usize = 4;
 
 /// Resource IDs for the trampoline metadata
 const RESOURCE_TRAMPOLINE_KIND: windows::core::PCWSTR = windows::core::w!("UV_TRAMPOLINE_KIND");
@@ -46,6 +47,23 @@ enum TrampolineKind {
 }
 
 impl TrampolineKind {
+    const fn magic_number(self) -> &'static [u8; MAGIC_NUMBER_SIZE] {
+        match self {
+            Self::Script => b"UVSC",
+            Self::Python => b"UVPY",
+        }
+    }
+
+    fn from_buffer(buffer: &[u8]) -> Option<Self> {
+        if buffer.ends_with(Self::Script.magic_number()) {
+            Some(Self::Script)
+        } else if buffer.ends_with(Self::Python.magic_number()) {
+            Some(Self::Python)
+        } else {
+            None
+        }
+    }
+
     fn from_resource(data: &[u8]) -> Option<Self> {
         match data.first() {
             Some(1) => Some(Self::Script),
@@ -92,20 +110,7 @@ fn make_child_cmdline() -> CString {
         error_and_exit("uv trampoline failed to determine executable path");
     });
 
-    // Load trampoline kind
-    let trampoline_kind = load_resource(RESOURCE_TRAMPOLINE_KIND)
-        .and_then(|data| TrampolineKind::from_resource(&data))
-        .unwrap_or_else(|| {
-            error_and_exit("uv trampoline failed to load trampoline kind from resources")
-        });
-
-    // Load Python path
-    let python_path = load_resource(RESOURCE_PYTHON_PATH)
-        .and_then(|data| String::from_utf8(data).ok())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            error_and_exit("uv trampoline failed to load Python path from resources")
-        });
+    let (trampoline_kind, python_path) = read_trampoline_metadata(executable_name.as_ref());
 
     let python_exe = if python_path.is_absolute() {
         python_path
@@ -233,6 +238,126 @@ fn is_virtualenv(executable: &Path) -> bool {
         .and_then(Path::parent)
         .map(|path| path.join("pyvenv.cfg").is_file())
         .unwrap_or(false)
+}
+
+fn read_trampoline_metadata(executable_name: &Path) -> (TrampolineKind, PathBuf) {
+    if let Some(kind_data) = load_resource(RESOURCE_TRAMPOLINE_KIND) {
+        let trampoline_kind = TrampolineKind::from_resource(&kind_data).unwrap_or_else(|| {
+            error_and_exit("uv trampoline failed to load trampoline kind from resources")
+        });
+
+        let python_path = load_resource(RESOURCE_PYTHON_PATH)
+            .and_then(|data| String::from_utf8(data).ok())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                error_and_exit("uv trampoline failed to load Python path from resources")
+            });
+
+        return (trampoline_kind, python_path);
+    }
+
+    read_legacy_trampoline_metadata(executable_name)
+}
+
+/// Reads the executable binary from the back to find:
+///
+/// * The path to the Python executable
+/// * The kind of trampoline we are executing
+///
+/// The executable is expected to have the following format:
+///
+/// * The file must end with the magic number `UVPY` or `UVSC` (identifying the trampoline kind)
+/// * The last 4 bytes (little endian) are the length of the path to the Python executable
+/// * The path encoded as UTF-8 comes right before the length
+fn read_legacy_trampoline_metadata(executable_name: &Path) -> (TrampolineKind, PathBuf) {
+    let mut file_handle = File::open(executable_name).unwrap_or_else(|_| {
+        print_last_error_and_exit(&format!(
+            "Failed to open executable '{}'",
+            &*executable_name.to_string_lossy(),
+        ));
+    });
+
+    let metadata = executable_name.metadata().unwrap_or_else(|_| {
+        print_last_error_and_exit(&format!(
+            "Failed to get the size of the executable '{}'",
+            &*executable_name.to_string_lossy(),
+        ));
+    });
+    let file_size = metadata.len();
+
+    // Start with a size of 1024 bytes which should be enough for most paths but avoids reading the
+    // entire file.
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut bytes_to_read = 1024.min(u32::try_from(file_size).unwrap_or(u32::MAX));
+
+    let mut kind;
+    let path: String = loop {
+        // SAFETY: Casting to usize is safe because we only support 64-bit systems where usize is
+        // guaranteed to be larger than u32.
+        buffer.resize(bytes_to_read as usize, 0);
+
+        file_handle
+            .seek(SeekFrom::Start(file_size - u64::from(bytes_to_read)))
+            .unwrap_or_else(|_| {
+                print_last_error_and_exit("Failed to set the file pointer to the end of the file");
+            });
+
+        let read_bytes = file_handle.read(&mut buffer).unwrap_or_else(|_| {
+            print_last_error_and_exit("Failed to read the executable file");
+        });
+        buffer.truncate(read_bytes);
+
+        let Some(inner_kind) = TrampolineKind::from_buffer(&buffer) else {
+            error_and_exit(
+                "Magic number 'UVSC' or 'UVPY' not found at the end of the file. Did you append the magic number, the length and the path to the python executable at the end of the file?",
+            );
+        };
+        kind = inner_kind;
+
+        buffer.truncate(buffer.len() - kind.magic_number().len());
+
+        let path_len = match buffer.get(buffer.len() - PATH_LEN_SIZE..) {
+            Some(path_len) => {
+                let path_len = u32::from_le_bytes(path_len.try_into().unwrap_or_else(|_| {
+                    error_and_exit("Slice length is not equal to 4 bytes");
+                }));
+
+                if path_len > MAX_PATH_LEN {
+                    error_and_exit(&format!(
+                        "Only paths with a length up to 32KBs are supported but the python path has a length of {}",
+                        path_len
+                    ));
+                }
+
+                path_len as usize
+            }
+            None => {
+                error_and_exit(
+                    "Python executable length missing. Did you write the length of the path to the Python executable before the magic number?",
+                );
+            }
+        };
+
+        buffer.truncate(buffer.len() - PATH_LEN_SIZE);
+
+        if let Some(path_offset) = buffer.len().checked_sub(path_len) {
+            buffer.drain(..path_offset);
+
+            break String::from_utf8(buffer).unwrap_or_else(|_| {
+                error_and_exit("Python executable path is not a valid UTF-8 encoded path");
+            });
+        } else {
+            bytes_to_read = (path_len + kind.magic_number().len() + PATH_LEN_SIZE) as u32;
+
+            if u64::from(bytes_to_read) > file_size {
+                error_and_exit(
+                    "The length of the python executable path exceeds the file size. Verify that the path length is appended to the end of the launcher script as a u32 in little endian",
+                );
+            }
+        }
+    };
+
+    (kind, PathBuf::from(path))
 }
 
 fn push_arguments(output: &mut Vec<u8>) {
